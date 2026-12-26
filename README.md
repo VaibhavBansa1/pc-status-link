@@ -33,10 +33,13 @@ sequenceDiagram
     PC->>ESP: PC stats, sequence number + signature
     ESP->>ESP: Check signature and sequence number
     ESP-->>PC: Command 1 (lock) + signature
-    PC->>PC: Check signature, then lock
+    PC->>PC: Check signature
     PC->>ESP: Next sync: "lock OK"
     ESP->>Phone: Status: "PC on: lock OK"
+    PC->>PC: Lock, 3 s after the command arrived
 ```
+
+The PC confirms a command before running it, because it can't send anything once it is asleep or off. So "lock OK" means the PC received the command. If the command then fails, Status changes to "lock failed".
 
 The PC always starts the connection, so it needs no open port or firewall rule. If it stops syncing for 15 seconds, the ESP reports it as off.
 
