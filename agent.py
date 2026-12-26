@@ -1,8 +1,9 @@
 """PC Status Link: connects this PC to the ESP8266 over the home network.
 
-Sends CPU and RAM and accepts a fixed list of commands only.
+Sends CPU, RAM and GPU use and accepts a fixed list of commands only.
 Run:  python agent.py            (normal)
       python agent.py --dry-run  (commands are logged, not executed)
+      python agent.py --boot     (from Windows startup until someone logs in)
 """
 import configparser
 import hashlib
@@ -19,8 +20,11 @@ from pathlib import Path
 
 import psutil
 
+from gpu import Gpu
+
 HERE = Path(__file__).resolve().parent
 DRY_RUN = "--dry-run" in sys.argv
+BOOT = "--boot" in sys.argv
 SYNC_EVERY = 2  # seconds; stays on the home network, so no Blynk messages are used
 
 # Value of the "Cmd" datastream -> (name, Windows command). 6 (refresh) is handled by the ESP.
@@ -62,7 +66,8 @@ class Agent:
     def __init__(self, host, secret):
         self.host, self.secret = host, secret.encode()
         self.seq = 0
-        self.note = ""
+        self.note = "at login screen" if BOOT else "logged in"  # reported once
+        self.gpu = Gpu()
         self.connected = None
 
     def sign(self, text):
@@ -72,7 +77,8 @@ class Agent:
         """Send the status and return the waiting command code (0 = none)."""
         self.seq = max(self.seq + 1, int(time.time() * 1000))
         note = self.note
-        text = f"{self.seq}|{round(psutil.cpu_percent())}|{round(psutil.virtual_memory().percent)}|{note}"
+        stats = [round(psutil.cpu_percent()), round(psutil.virtual_memory().percent), *self.gpu.read()]
+        text = "|".join(map(str, [self.seq, *stats, note]))
         conn = http.client.HTTPConnection(self.host, 80, timeout=4)
         try:
             conn.request("POST", "/sync", f"{text}|{self.sign(text)}", {"Content-Type": "text/plain"})
@@ -107,7 +113,7 @@ class Agent:
             self.note = f"{name} failed"
 
     def run(self):
-        while True:
+        while not (BOOT and psutil.users()):  # the login agent takes over
             try:
                 code = self.sync()
                 if self.connected is not True:
@@ -124,9 +130,13 @@ class Agent:
 def main():
     setup_logging()
     lock = socket.socket()  # allows only one copy to run
-    try:
-        lock.bind(("127.0.0.1", 47653))
-    except OSError:
+    for attempt in range(15):  # the boot agent needs a moment to stop after a login
+        try:
+            lock.bind(("127.0.0.1", 47653))
+            break
+        except OSError:
+            time.sleep(1)
+    else:
         log.error("The agent is already running.")
         sys.exit(1)
     Agent(*load_config()).run()

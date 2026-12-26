@@ -15,20 +15,29 @@
 #define PIN_CPU    V11
 #define PIN_RAM    V12
 #define PIN_CMD    V13
+#define PIN_GPU    V14
+#define PIN_VRAM   V15
+#define PIN_SPILL  V16
 
 const unsigned long PC_TIMEOUT = 15000;            // no sync for this long = PC off
 const unsigned long COMMAND_TTL = 10000;           // undelivered commands expire
-const unsigned long REPORT_EVERY = 15UL * 60000UL; // Blynk free plan has a message limit
 const int CMD_REFRESH = 6;
+
+// Order of the numbers in a sync message: CPU %, RAM %, GPU %, VRAM MB, spill MB
+const int STATS = 5;
+const int STAT_PINS[STATS] = {PIN_CPU, PIN_RAM, PIN_GPU, PIN_VRAM, PIN_SPILL};
 
 ESP8266WebServer server(80);
 WiFiUDP udp;
 
 uint64_t lastSeq = 0;
-unsigned long lastSync = 0, commandAt = 0, lastReport = 0;
-bool pcOn = false, reportNow = true;
+unsigned long lastSync = 0, commandAt = 0;
+bool pcOn = false;
+bool reportNow = true;    // send the Status text
+bool sendStats = true;    // also send the numbers: only on refresh, or to zero them when the PC is off
 int pendingCommand = 0;
-int cpu = 0, ram = 0;
+long stats[STATS] = {0};
+long sentStats[STATS] = {-1, -1, -1, -1, -1};
 String note;
 
 String sign(const String &text) {
@@ -60,7 +69,7 @@ void wakePc() {
   reportNow = true;
 }
 
-// Body: seq|cpu|ram|note|signature   Reply: command|signature
+// Body: seq|cpu|ram|gpu|vram|spill|note|signature   Reply: command|signature
 void handleSync() {
   const String body = server.arg("plain");
   const int cut = body.lastIndexOf('|');
@@ -68,12 +77,17 @@ void handleSync() {
     server.send(403, "text/plain", "bad signature");
     return;
   }
-  const int a = body.indexOf('|'), b = body.indexOf('|', a + 1), c = body.indexOf('|', b + 1);
-  if (b < 0 || c < 0 || c >= cut) {
-    server.send(400, "text/plain", "bad format");
-    return;
+  int bar[STATS + 1];  // positions of the '|' after seq and after each number
+  int from = 0;
+  for (int i = 0; i <= STATS; i++) {
+    bar[i] = body.indexOf('|', from);
+    if (bar[i] < 0 || bar[i] >= cut) {
+      server.send(400, "text/plain", "bad format");
+      return;
+    }
+    from = bar[i] + 1;
   }
-  const String seqText = body.substring(0, a);
+  const String seqText = body.substring(0, bar[0]);
   const uint64_t seq = strtoull(seqText.c_str(), nullptr, 10);
   if (seq <= lastSeq) {  // an old message sent again
     server.send(409, "text/plain", "old message");
@@ -81,9 +95,8 @@ void handleSync() {
   }
   lastSeq = seq;
   lastSync = millis();
-  cpu = body.substring(a + 1, b).toInt();
-  ram = body.substring(b + 1, c).toInt();
-  const String newNote = body.substring(c + 1, cut);
+  for (int i = 0; i < STATS; i++) stats[i] = body.substring(bar[i] + 1, bar[i + 1]).toInt();
+  const String newNote = body.substring(bar[STATS] + 1, cut);
   if (newNote.length()) {
     note = newNote;
     reportNow = true;
@@ -103,7 +116,7 @@ BLYNK_WRITE(PIN_CMD) {
   if (code < 1 || code > 6) return;
   Blynk.virtualWrite(PIN_CMD, 0);
   if (code == CMD_REFRESH) {
-    reportNow = true;
+    reportNow = sendStats = true;
   } else if (!pcOn) {
     note = "command ignored";
     reportNow = true;
@@ -115,7 +128,7 @@ BLYNK_WRITE(PIN_CMD) {
 
 // The existing power button, whichever virtual pin it uses.
 BLYNK_WRITE_DEFAULT() {
-  if (request.pin < PIN_STATUS || request.pin > PIN_CMD) {
+  if (request.pin < PIN_STATUS || request.pin > PIN_SPILL) {
     if (param.asInt() == 1) wakePc();
   }
 }
@@ -124,10 +137,13 @@ void report() {
   String text = pcOn ? "PC on" : "PC off";
   if (note.length()) text += ": " + note;
   Blynk.virtualWrite(PIN_STATUS, text);
-  Blynk.virtualWrite(PIN_CPU, pcOn ? cpu : 0);
-  Blynk.virtualWrite(PIN_RAM, pcOn ? ram : 0);
-  reportNow = false;
-  lastReport = millis();
+  for (int i = 0; sendStats && i < STATS; i++) {  // unchanged numbers are skipped to save Blynk messages
+    const long value = pcOn ? stats[i] : 0;
+    if (value == sentStats[i]) continue;
+    Blynk.virtualWrite(STAT_PINS[i], value);
+    sentStats[i] = value;
+  }
+  reportNow = sendStats = false;
 }
 
 void setup() {
@@ -152,8 +168,8 @@ void loop() {
     pcOn = false;
     note = "";
     pendingCommand = 0;
-    reportNow = true;
+    reportNow = sendStats = true;
   }
   if (pendingCommand && now - commandAt > COMMAND_TTL) pendingCommand = 0;
-  if (Blynk.connected() && (reportNow || (pcOn && now - lastReport > REPORT_EVERY))) report();
+  if (Blynk.connected() && reportNow) report();
 }
