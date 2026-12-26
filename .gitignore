@@ -1,0 +1,7 @@
+config.ini
+.venv/
+__pycache__/
+*.log*
+firmware/include/settings.h
+firmware/.pio/
+backup/
